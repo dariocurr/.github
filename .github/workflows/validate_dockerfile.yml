@@ -32,7 +32,8 @@ jobs:
 
   merge:
     needs: validate
-    if: ${{ inputs.from }} && ${{ inputs.to }}
+    # Only for a run on `from` itself: a pull request must build, not merge the branch into `to`.
+    if: inputs.from && inputs.to && github.ref == format('refs/heads/{0}', inputs.from)
     runs-on: ubuntu-latest
     steps:
       - name: merge ${{ inputs.from }} in ${{ inputs.to }} branch
