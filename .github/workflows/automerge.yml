@@ -1,0 +1,175 @@
+name: automerge
+
+# Squash-merges a pull request once every check reported on its head commit is green. Only pull requests from
+# the repository owner, Dependabot or pre-commit.ci, from a branch of the same repository: others wait for a
+# person. GitHub may refuse the token pull requests that edit workflow files: those are merged by hand.
+#
+# Call it from a workflow that runs on `workflow_run`, so that a pull request cannot change these rules
+# for itself. It acts once per run of the workflows listed there, on the checks reported by then. If another
+# check goes green later (a re-run, say), re-run the caller or merge by hand.
+#
+#   on:
+#     workflow_run:
+#       workflows: [validate]
+#       types: [completed]
+#   permissions:
+#     actions: write # only for `start_workflows`
+#     checks: read
+#     contents: write
+#     pull-requests: read
+#     statuses: read
+#   jobs:
+#     merge:
+#       uses: dariocurr/.github/.github/workflows/automerge.yml@main
+#       with:
+#         start_workflows: validate.yml
+on:
+  workflow_call:
+    inputs:
+      manual_paths:
+        description: extended regular expression; a pull request that changes a matching path waits for a person
+        required: false
+        type: string
+      settle_seconds:
+        description: how long to wait for other checks (CodeQL, pre-commit.ci) to appear
+        required: false
+        type: number
+        default: 60
+      start_event:
+        description: "`repository_dispatch` event to send after the merge"
+        required: false
+        type: string
+      start_workflows:
+        description: workflow files to start on the default branch after the merge, separated by spaces
+        required: false
+        type: string
+
+jobs:
+  merge:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # A pull request can start several of the caller's workflows: the later run waits, then finds it merged.
+    concurrency:
+      group: automerge-${{ github.event.workflow_run.head_sha }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BASE: ${{ github.event.repository.default_branch }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: find the pull request
+        id: find
+        env:
+          MANUAL_PATHS: ${{ inputs.manual_paths }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          number=$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/pulls" --jq '
+            [.[] | select(.state == "open" and (.draft | not) and .head.sha == env.HEAD_SHA and .base.ref == env.BASE
+              and (.user.login | IN(env.OWNER, "dependabot[bot]", "pre-commit-ci[bot]")))][0].number // empty')
+          if [ -z "$number" ]; then
+            echo "No pull request to merge for $HEAD_SHA"
+            exit 0
+          fi
+
+          if [ -n "$MANUAL_PATHS" ]; then
+            files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$number/files?per_page=100" \
+              --jq '.[] | .filename, (.previous_filename // empty)')
+            status=0
+            matches=$(grep -E -e "$MANUAL_PATHS" <<< "$files") || status=$?
+            if [ "$status" -gt 1 ]; then
+              echo "::error::manual_paths is not a valid regular expression"
+              exit 1
+            fi
+            if [ "$status" -eq 0 ]; then
+              echo "::warning::Pull request $number changes $(head -n 1 <<< "$matches"): merge it by hand"
+              exit 0
+            fi
+          fi
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
+      - name: wait for the other checks
+        if: steps.find.outputs.number
+        env:
+          NUMBER: ${{ steps.find.outputs.number }}
+          SETTLE_SECONDS: ${{ inputs.settle_seconds }}
+        run: |
+          sleep "$SETTLE_SECONDS"
+          while true; do
+            checks=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/check-runs?per_page=100" --jq '
+              .check_runs[] | if .status != "completed" then "pending \(.name)"
+                elif (.conclusion | IN("success", "skipped", "neutral")) then empty
+                else "failed \(.name)" end')
+            statuses=$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/status?per_page=100" --jq '
+              .statuses[] | if .state == "pending" then "pending \(.context)"
+                elif .state == "success" then empty
+                else "failed \(.context)" end')
+            results=$(printf '%s\n%s\n' "$checks" "$statuses")
+            if grep '^failed ' <<< "$results"; then
+              echo "::error::Pull request $NUMBER not merged: a check failed"
+              exit 1
+            fi
+            if ! grep '^pending ' <<< "$results"; then break; fi
+            sleep 20
+          done
+
+      - name: merge the pull request
+        id: merge
+        if: steps.find.outputs.number
+        env:
+          NUMBER: ${{ steps.find.outputs.number }}
+        run: |
+          # `sha` makes GitHub refuse the merge if the branch moved after these checks. Retried
+          # because two merges at once can make one of them fail.
+          merged=false
+          for attempt in 1 2 3; do
+            if gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/merge" -f merge_method=squash -f sha="$HEAD_SHA" --jq .message; then
+              merged=true
+              break
+            fi
+            sleep $((attempt * 10))
+          done
+          # The merge can go through although its reply was an error.
+          if [ "$merged" = false ]; then
+            merged=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq .merged)
+          fi
+          if [ "$merged" = false ]; then
+            # GitHub may refuse this token a pull request that edits workflows: it has no such permission.
+            files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/files?per_page=100" --jq '.[].filename')
+            if grep -q '^\.github/workflows/' <<< "$files"; then
+              echo "::warning::Pull request $NUMBER edits workflow files: merge it by hand"
+              exit 0
+            fi
+            echo "::error::Pull request $NUMBER could not be merged"
+            exit 1
+          fi
+          echo "merged=true" >> "$GITHUB_OUTPUT"
+
+      # A merge with this token does not start the push workflows, and the pull request may have been
+      # checked against an older base: start the checks on the merged code.
+      - name: check the merged code
+        if: steps.merge.outputs.merged && (inputs.start_event || inputs.start_workflows)
+        env:
+          NUMBER: ${{ steps.find.outputs.number }}
+          START_EVENT: ${{ inputs.start_event }}
+          START_WORKFLOWS: ${{ inputs.start_workflows }}
+        run: |
+          retry() {
+            for attempt in 1 2 3; do
+              if "$@"; then return 0; fi
+              sleep $((attempt * 10))
+            done
+            echo "::error::Pull request $NUMBER is merged, but its checks did not start on $BASE: $*"
+            return 1
+          }
+
+          failed=0
+          for workflow in $START_WORKFLOWS; do
+            retry gh workflow run "$workflow" --repo "$GITHUB_REPOSITORY" --ref "$BASE" || failed=1
+          done
+          if [ -n "$START_EVENT" ]; then
+            retry gh api -X POST "repos/$GITHUB_REPOSITORY/dispatches" -f event_type="$START_EVENT" || failed=1
+          fi
+          exit "$failed"
