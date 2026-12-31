@@ -155,8 +155,8 @@ jobs:
           echo "merged=true" >> "$GITHUB_OUTPUT"
 
       # A merge with this token does not start the push workflows, and the pull request may have been
-      # checked against an older base: start the checks on the merged code.
-      - name: check the merged code
+      # checked against an older base: start on the merged code what the caller names.
+      - name: start the workflows on the merged code
         if: steps.merge.outputs.merged && (inputs.start_event || inputs.start_workflows)
         env:
           NUMBER: ${{ steps.find.outputs.number }}
@@ -168,7 +168,7 @@ jobs:
               if "$@"; then return 0; fi
               sleep $((attempt * 10))
             done
-            echo "::error::Pull request $NUMBER is merged, but its checks did not start on $BASE: $*"
+            echo "::error::Pull request $NUMBER is merged, but this did not start on $BASE, start it by hand: $*"
             return 1
           }
 
